@@ -29,7 +29,10 @@ auto get_quantized_kernel_wrapped(
     int bits,
     Args... args) {
   std::string template_def;
-  std::string fname = ((mode == "affine") ? "affine_" : "fp_") + func;
+  // "affine" -> affine_<func>; "affine_sym" (bias-free) -> affine_sym_<func>;
+  // other modes use the fp kernels.
+  std::string fname = (mode.rfind("affine", 0) == 0) ? (mode + "_" + func)
+                                                     : ("fp_" + func);
   template_def = get_template_definition(
       name, fname, type, group_size, bits, std::forward<Args>(args)...);
   return get_quantized_kernel(d, name, template_def, mode);
@@ -2175,8 +2178,11 @@ void dispatch_qmv(
     const Stream& s,
     const std::string& mode) {
   // It is a qmv with a small inner dimension so route to qmv_quad kernel
+  // PrismML bias-free exclusion (no affine_sym qmv_quad variant; it falls through
+  // to the plain qmv), added to upstream's K == 64 1-bit guard (#3161) and
+  // global_scale exclusion. wangqi modified 2026-10-17 / 2026-10-30
   if ((K == 128 || (K == 64 && bits >= 2)) && is_power_of_2(bits) &&
-      !global_scale) {
+      !global_scale && mode != "affine_sym") {
     qmv_quad(x, w, scales, biases, out, group_size, bits, M, N, K, d, s, mode);
     return;
   }
@@ -2221,6 +2227,35 @@ void dispatch_qmm_t(
     QuantizationMode qmode) {
   int vector_limit = get_qmv_batch_limit(K, N, d);
   auto mode = quantization_mode_to_string(qmode);
+
+  // PrismML bias-free (symmetric) affine: scales-only checkpoints; the bias is
+  // derived in-kernel. Decode path (1/2-bit qmv, small M) only for now, and
+  // only the affine_sym_qmv / affine_sym_qmv_fast kernels exist, so it skips
+  // upstream's qmv_mma and NAX routes and goes straight to dispatch_qmv.
+  // wangqi modified 2027-01-01
+  if (qmode == QuantizationMode::Affine && !biases) {
+    if (bits > 2 || M >= vector_limit) {
+      throw std::runtime_error(
+          "[QuantizedMatmul] Bias-free affine currently supports the 1/2-bit "
+          "decode path (transpose=true, small M) only.");
+    }
+    dispatch_qmv(
+        x,
+        w,
+        scales,
+        biases,
+        std::nullopt,
+        out,
+        group_size,
+        bits,
+        M,
+        N,
+        K,
+        d,
+        s,
+        "affine_sym");
+    return;
+  }
 
   // For few rows use qmv_mma when N/K is large enough.
   if (non_batched && (M <= 16) &&
@@ -2334,7 +2369,14 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
   }
 
   auto mode = quantization_mode_to_string(mode_);
-
+  // PrismML bias-free (symmetric) affine is decode-path only: upstream moved
+  // the transposed route to dispatch_qmm_t (which maps it to affine_sym), so
+  // here only the refusal is left. wangqi modified 2027-01-01
+  if (mode_ == QuantizationMode::Affine && !biases) {
+    throw std::runtime_error(
+        "[QuantizedMatmul] Bias-free affine currently supports the 1/2-bit "
+        "decode path (transpose=true, small M) only.");
+  }
   // It is a matrix matrix product.
   if (M >= 4) {
     qmm(x,
