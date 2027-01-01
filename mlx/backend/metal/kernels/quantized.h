@@ -3140,15 +3140,17 @@ template <typename T, int group_size, int bits, bool has_global_scale = false>
 
 // Scales-only (bias-free) qmv kernels, selected by mode "affine_sym".
 // PrismML port from PrismML-Eng/mlx 4fc91df60; template lists mirror
-// affine_qmv_fast / affine_qmv (partial_rows from upstream #4516).
-// wangqi modified 2026-10-17 / 2026-10-30
+// affine_qmv_fast / affine_qmv (partial_rows from upstream #4516), in the
+// order the host's qmv() passes since upstream #4741 (v0.32.5):
+// has_global_scale, batched, partial_rows, results_per_simdgroup.
+// wangqi modified 2026-10-17 / 2026-10-30 / 2027-01-01
 template <
     typename T,
     int group_size,
     int bits,
+    bool has_global_scale, // unused
     bool batched,
     bool partial_rows = false,
-    bool has_global_scale = false,
     int results_per_simdgroup = 4>
 [[kernel]] void affine_sym_qmv_fast(
     const device uint32_t* w [[buffer(0)]],
@@ -3204,9 +3206,9 @@ template <
     typename T,
     int group_size,
     int bits,
+    bool has_global_scale, // unused
     bool batched,
     bool partial_rows = false,
-    bool has_global_scale = false,
     int results_per_simdgroup = 4>
 [[kernel]] void affine_sym_qmv(
     const device uint32_t* w [[buffer(0)]],
